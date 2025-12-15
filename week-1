@@ -1,0 +1,105 @@
+"""
+main.py
+Data Exploration, Cleaning, Outlier Handling, Feature Engineering, and Scaling
+Author: Your Name
+Date: 2025-11-01
+"""
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.preprocessing import StandardScaler, MinMaxScaler
+
+# ----------------------------
+# Step 1: Load Dataset
+# ----------------------------
+# Option 1: Load CSV dataset
+# df = pd.read_csv('../data/customer_transactions.csv')
+
+# Option 2: Generate synthetic dataset
+from sklearn.datasets import make_classification
+
+X, y = make_classification(n_samples=500, n_features=8, n_informative=5,
+                           n_redundant=2, random_state=42)
+df = pd.DataFrame(X, columns=[f'feature_{i}' for i in range(8)])
+df['target'] = y
+
+print("Initial Dataset Info:")
+print(df.info())
+print(df.head())
+print(df.describe())
+
+# ----------------------------
+# Step 2: Exploratory Data Analysis
+# ----------------------------
+# Check for missing values
+print("\nMissing Values:\n", df.isnull().sum())
+
+# Visualize distributions
+numeric_features = df.select_dtypes(include=['float64', 'int64']).columns
+for col in numeric_features:
+    plt.figure(figsize=(6,4))
+    sns.histplot(df[col], kde=True)
+    plt.title(f'Distribution of {col}')
+    plt.show()
+
+# Boxplot for outlier detection
+for col in numeric_features[:-1]:  # skip target
+    plt.figure(figsize=(6,4))
+    sns.boxplot(x=df[col])
+    plt.title(f'Boxplot of {col}')
+    plt.show()
+
+# Pairplot to explore relationships
+sns.pairplot(df[numeric_features])
+plt.show()
+
+# ----------------------------
+# Step 3: Data Cleaning
+# ----------------------------
+# Handle missing values (example: fill numeric NaN with mean)
+df.fillna(df.mean(), inplace=True)
+
+# ----------------------------
+# Step 4: Outlier Handling
+# Using IQR method
+for col in numeric_features[:-1]:  # skip target
+    Q1 = df[col].quantile(0.25)
+    Q3 = df[col].quantile(0.75)
+    IQR = Q3 - Q1
+    lower_bound = Q1 - 1.5 * IQR
+    upper_bound = Q3 + 1.5 * IQR
+    # Cap outliers
+    df[col] = np.where(df[col] < lower_bound, lower_bound,
+                       np.where(df[col] > upper_bound, upper_bound, df[col]))
+
+# ----------------------------
+# Step 5: Feature Engineering
+# ----------------------------
+# Example 1: Feature interaction
+df['feature_0_1_interaction'] = df['feature_0'] * df['feature_1']
+
+# Example 2: Feature ratio
+# Avoid division by zero
+df['feature_2_3_ratio'] = df['feature_2'] / (df['feature_3'] + 1e-5)
+
+# ----------------------------
+# Step 6: Feature Scaling
+# ----------------------------
+scaler = StandardScaler()
+scaled_features = df[numeric_features[:-1]].copy()  # exclude target
+
+scaled_features = pd.DataFrame(scaler.fit_transform(scaled_features),
+                               columns=numeric_features[:-1])
+
+# Replace original numeric features with scaled values
+df[numeric_features[:-1]] = scaled_features
+
+print("\nDataset after cleaning, feature engineering, and scaling:")
+print(df.head())
+
+# ----------------------------
+# Optional: Save cleaned and engineered dataset
+# ----------------------------
+df.to_csv('../data/processed_dataset.csv', index=False)

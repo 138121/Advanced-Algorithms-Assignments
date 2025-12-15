@@ -1,0 +1,334 @@
+import os
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from pathlib import Path
+
+from sklearn.datasets import make_classification
+from sklearn.model_selection import train_test_split
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (
+    confusion_matrix,
+    classification_report,
+    roc_auc_score,
+    roc_curve,
+    precision_score,
+    recall_score,
+    f1_score,
+    accuracy_score,
+)
+
+RANDOM_STATE = 42
+TEST_SIZE = 0.2
+FIG_DIR = Path("figures")
+FIG_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def generate_synthetic_credit_data(n_samples: int = 3000, random_state: int = RANDOM_STATE) -> pd.DataFrame:
+    """
+    Generate a synthetic dataset that mimics credit approval features.
+    Target: approved (0/1)
+    Numeric: income, credit_score, debt_ratio, age
+    Categorical: employment_type, home_ownership, region
+    """
+    X, y = make_classification(
+        n_samples=n_samples,
+        n_features=6,
+        n_informative=4,
+        n_redundant=2,
+        n_clusters_per_class=2,
+        weights=[0.6, 0.4],  # slight imbalance
+        flip_y=0.02,
+        class_sep=1.0,
+        random_state=random_state,
+    )
+
+    df = pd.DataFrame(X, columns=[f"x{i}" for i in range(X.shape[1])])
+    df["approved"] = y
+
+    # Map raw features to domain-like variables
+    rng = np.random.default_rng(random_state)
+
+    # Numeric features derived and scaled to realistic ranges
+    df["income"] = np.exp(df["x0"]) * 30000  # skewed income
+    df["credit_score"] = np.clip(650 + 50 * df["x1"], 300, 850)  # approximate credit score scale
+    df["debt_ratio"] = np.clip(0.25 + 0.2 * df["x2"], 0.0, 1.5)  # debt/income ratio
+    df["age"] = np.clip(30 + 8 * df["x3"], 18, 80)
+
+    # Categorical features with some correlation to approval
+    employment_types = np.array(["salaried", "self_employed", "contract"])
+    home_ownerships = np.array(["rent", "own", "mortgage"])
+    regions = np.array(["midwest", "south", "west", "northeast"])
+
+    # Slight signal: higher income => more likely "own", "mortgage"
+    df["home_ownership"] = np.where(df["income"] > df["income"].median(), rng.choice(["own", "mortgage"], size=len(df)), rng.choice(["rent", "mortgage"], size=len(df)))
+    # Employment type correlated with debt_ratio/credit_score
+    df["employment_type"] = np.where(df["credit_score"] > df["credit_score"].median(), rng.choice(["salaried", "contract"], size=len(df)), rng.choice(["self_employed", "contract"], size=len(df)))
+    df["region"] = rng.choice(regions, size=len(df))
+
+    # Introduce missingness (MCAR/weak MAR) for demonstration
+    mask_income = rng.random(len(df)) < 0.05
+    mask_emp = rng.random(len(df)) < 0.03
+    mask_home = rng.random(len(df)) < 0.02
+    df.loc[mask_income, "income"] = np.nan
+    df.loc[mask_emp, "employment_type"] = np.nan
+    df.loc[mask_home, "home_ownership"] = np.nan
+
+    # Final selection of columns
+    cols = ["income", "credit_score", "debt_ratio", "age", "employment_type", "home_ownership", "region", "approved"]
+    return df[cols]
+
+
+def eda(df: pd.DataFrame) -> None:
+    """Perform targeted EDA and save plots."""
+    print("\n=== EDA ===")
+    print("Head:\n", df.head())
+    print("\nData types:\n", df.dtypes)
+    print("\nClass balance:\n", df["approved"].value_counts(normalize=True).round(3))
+    print("\nMissingness (%):\n", df.isna().mean().round(3))
+
+    # Histograms for numeric features
+    numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
+    numeric_cols.remove("approved")
+    df[numeric_cols].hist(bins=20, figsize=(10, 6))
+    plt.suptitle("Numeric Feature Distributions")
+    plt.tight_layout()
+    plt.savefig(FIG_DIR / "histograms_numeric.png")
+    plt.close()
+
+    # Boxplots for numeric features
+    plt.figure(figsize=(10, 5))
+    df[numeric_cols].plot(kind="box")
+    plt.title("Numeric Feature Boxplots")
+    plt.tight_layout()
+    plt.savefig(FIG_DIR / "boxplots_numeric.png")
+    plt.close()
+
+    # Correlation heatmap for numeric features
+    corr = df[numeric_cols + ["approved"]].corr()
+    plt.figure(figsize=(8, 6))
+    im = plt.imshow(corr, cmap="coolwarm", vmin=-1, vmax=1)
+    plt.colorbar(im)
+    plt.xticks(range(len(corr.columns)), corr.columns, rotation=45, ha="right")
+    plt.yticks(range(len(corr.columns)), corr.columns)
+    plt.title("Correlation Heatmap (Numeric Features)")
+    plt.tight_layout()
+    plt.savefig(FIG_DIR / "correlation_heatmap.png")
+    plt.close()
+
+
+def build_pipeline(numeric_features, categorical_features, class_weight=None, C=1.0, penalty="l2", solver="liblinear"):
+    """Create preprocessing + logistic regression pipeline."""
+    numeric_transformer = Pipeline(
+        steps=[
+            ("imputer", SimpleImputer(strategy="median")),
+            ("scaler", StandardScaler()),
+        ]
+    )
+
+    categorical_transformer = Pipeline(
+        steps=[
+            ("imputer", SimpleImputer(strategy="most_frequent")),
+            ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
+        ]
+    )
+
+    preprocessor = ColumnTransformer(
+        transformers=[
+            ("num", numeric_transformer, numeric_features),
+            ("cat", categorical_transformer, categorical_features),
+        ]
+    )
+
+    model = LogisticRegression(
+        C=C,
+        penalty=penalty,
+        solver=solver,
+        class_weight=class_weight,
+        random_state=RANDOM_STATE,
+        max_iter=2000,
+    )
+
+    pipe = Pipeline(steps=[("preprocessor", preprocessor), ("model", model)])
+    return pipe
+
+
+def get_feature_names(preprocessor: ColumnTransformer) -> list:
+    """Retrieve final feature names after ColumnTransformer."""
+    feature_names = []
+
+    # Numeric features: names preserved by StandardScaler
+    num_features = preprocessor.transformers_[0][2]
+    feature_names.extend(num_features)
+
+    # Categorical features: expanded by OneHotEncoder
+    cat_pipeline = preprocessor.named_transformers_["cat"]
+    ohe = cat_pipeline.named_steps["onehot"]
+    cat_features = preprocessor.transformers_[1][2]
+    ohe_features = ohe.get_feature_names_out(cat_features)
+    feature_names.extend(list(ohe_features))
+
+    return feature_names
+
+
+def evaluate_thresholds(y_true, y_proba, thresholds, context="fintech"):
+    """Evaluate metrics at different thresholds and print a summary."""
+    print("\n=== Threshold Analysis ===")
+    best = None
+    for t in thresholds:
+        y_pred = (y_proba >= t).astype(int)
+        cm = confusion_matrix(y_true, y_pred)
+        acc = accuracy_score(y_true, y_pred)
+        prec = precision_score(y_true, y_pred, zero_division=0)
+        rec = recall_score(y_true, y_pred)
+        f1 = f1_score(y_true, y_pred)
+        tn, fp, fn, tp = cm.ravel()
+        print(f"\nThreshold = {t:.2f}")
+        print(f"Confusion Matrix:\n{cm}")
+        print(f"Accuracy={acc:.3f}  Precision={prec:.3f}  Recall={rec:.3f}  F1={f1:.3f}")
+        print(f"False Positives={fp}  False Negatives={fn}")
+
+        # Example selection heuristic for fintech: prefer fewer false positives (approving risky applicants)
+        score = f1 - 0.5 * (fp / (fp + tp + 1e-9))  # penalize FP
+        if best is None or score > best[0]:
+            best = (score, t, acc, prec, rec, f1, fp, fn)
+
+    print("\nSuggested threshold (risk-aware):", f"{best[1]:.2f}")
+    print(f"Metrics at suggested threshold: Acc={best[2]:.3f} Prec={best[3]:.3f} Rec={best[4]:.3f} F1={best[5]:.3f} FP={best[6]} FN={best[7]}")
+    return best[1]
+
+
+def main():
+    # 1) Dataset selection & EDA
+    df = generate_synthetic_credit_data(n_samples=3000, random_state=RANDOM_STATE)
+    eda(df)
+
+    # Split
+    X = df.drop(columns=["approved"])
+    y = df["approved"]
+    X_train, X_test, y_train, y_test = train_test_split(
+        X,
+        y,
+        test_size=TEST_SIZE,
+        stratify=y,
+        random_state=RANDOM_STATE,
+    )
+
+    # 2) Preprocessing
+    numeric_features = X.select_dtypes(include=[np.number]).columns.tolist()
+    categorical_features = X.select_dtypes(exclude=[np.number]).columns.tolist()
+
+    # 3) Model development (consider class_weight="balanced" if imbalance is notable)
+    class_balance = y.value_counts(normalize=True)
+    class_weight = "balanced" if (class_balance.min() < 0.45) else None
+
+    pipe = build_pipeline(
+        numeric_features=numeric_features,
+        categorical_features=categorical_features,
+        class_weight=class_weight,
+        C=1.0,  # Regularization strength (lower -> stronger regularization)
+        penalty="l2",
+        solver="liblinear",  # Good for smaller datasets and L2; lbfgs also fine
+    )
+
+    pipe.fit(X_train, y_train)
+
+    # 3) Interpretation: coefficients and odds ratios
+    # Inspect coefficients for the trained model; map them to feature names
+    preprocessor = pipe.named_steps["preprocessor"]
+    feature_names = get_feature_names(preprocessor)
+    coef = pipe.named_steps["model"].coef_.flatten()
+    odds_ratios = np.exp(coef)
+
+    coef_df = pd.DataFrame({"feature": feature_names, "coef": coef, "odds_ratio": odds_ratios}).sort_values(by="odds_ratio", ascending=False)
+
+    print("\n=== Interpretation: Coefficients & Odds Ratios ===")
+    # Top positive and negative signals
+    print("\nTop 10 features increasing approval odds:")
+    print(coef_df.head(10).to_string(index=False))
+    print("\nTop 10 features decreasing approval odds:")
+    print(coef_df.sort_values(by="odds_ratio", ascending=True).head(10).to_string(index=False))
+
+    # Plain-English example explanation
+    example_feat = "credit_score"
+    if example_feat in coef_df["feature"].values:
+        row = coef_df.loc[coef_df["feature"] == example_feat].iloc[0]
+        print(
+            f"\nPlain-English: A one-standard-deviation increase in {example_feat} "
+            f"(after scaling) changes the odds of approval by a factor of {row['odds_ratio']:.2f}, "
+            "holding other features constant."
+        )
+    else:
+        print("\nPlain-English: See odds ratios above for how each encoded feature affects approval odds.")
+
+    # 4) Threshold & evaluation
+    y_proba = pipe.predict_proba(X_test)[:, 1]
+    y_pred_default = (y_proba >= 0.5).astype(int)
+
+    print("\n=== Evaluation @ Default Threshold (0.50) ===")
+    cm = confusion_matrix(y_test, y_pred_default)
+    print("Confusion Matrix:\n", cm)
+    print("\nClassification Report:\n", classification_report(y_test, y_pred_default, digits=3))
+
+    roc_auc = roc_auc_score(y_test, y_proba)
+    print(f"ROC-AUC: {roc_auc:.3f}")
+
+    # ROC curve
+    fpr, tpr, roc_thresholds = roc_curve(y_test, y_proba)
+    plt.figure(figsize=(6, 5))
+    plt.plot(fpr, tpr, label=f"ROC curve (AUC={roc_auc:.3f})")
+    plt.plot([0, 1], [0, 1], "k--", label="Random")
+    plt.xlabel("False Positive Rate")
+    plt.ylabel("True Positive Rate")
+    plt.title("ROC Curve")
+    plt.legend(loc="lower right")
+    plt.tight_layout()
+    plt.savefig(FIG_DIR / "roc_curve.png")
+    plt.close()
+
+    # Threshold analysis: trade-offs
+    chosen_t = evaluate_thresholds(y_test.values, y_proba, thresholds=[0.3, 0.4, 0.5, 0.6, 0.7], context="fintech")
+
+    # Final metrics at chosen threshold
+    y_pred_chosen = (y_proba >= chosen_t).astype(int)
+    acc = accuracy_score(y_test, y_pred_chosen)
+    prec = precision_score(y_test, y_pred_chosen, zero_division=0)
+    rec = recall_score(y_test, y_pred_chosen)
+    f1 = f1_score(y_test, y_pred_chosen)
+    print("\n=== Final Metrics @ Chosen Threshold ===")
+    print(f"Threshold={chosen_t:.2f}  Accuracy={acc:.3f}  Precision={prec:.3f}  Recall={rec:.3f}  F1={f1:.3f}  ROC-AUC={roc_auc:.3f}")
+
+    # 5) Responsible modeling (brief)
+    print("\n=== Responsible Modeling ===")
+    print("- Sensitive attributes (e.g., gender, race) are excluded from features.")
+    print("- Be cautious with proxy variables (e.g., region, home_ownership) that may correlate with sensitive attributes.")
+    print("- Consider fairness-aware evaluation and policy constraints in production.")
+
+    # Save an example confusion matrix figure for PPT
+    fig, ax = plt.subplots(figsize=(5, 4))
+    cm = confusion_matrix(y_test, y_pred_chosen)
+    im = ax.imshow(cm, cmap="Blues")
+    plt.colorbar(im, ax=ax)
+    ax.set_xlabel("Predicted")
+    ax.set_ylabel("Actual")
+    ax.set_title(f"Confusion Matrix (threshold={chosen_t:.2f})")
+    ax.set_xticks([0, 1])
+    ax.set_yticks([0, 1])
+    ax.set_xticklabels(["Reject", "Approve"])
+    ax.set_yticklabels(["Reject", "Approve"])
+    for (i, j), v in np.ndenumerate(cm):
+        ax.text(j, i, f"{v}", ha="center", va="center", color="black")
+    plt.tight_layout()
+    plt.savefig(FIG_DIR / "confusion_matrix.png")
+    plt.close()
+
+    print("\nDone. Plots saved to ./figures/.")
+    print("Suggested repo structure:\n- src/main.py\n- README.md\n- requirements.txt\n- figures/\n- .gitignore\n")
+
+
+if __name__ == "__main__":
+    main()
